@@ -32,6 +32,65 @@ def normalize_path_name(s):
     return re.sub(r"[^a-z0-9]", "", str(s).lower())
 
 
+def make_unique_column_names(df):
+    """Make duplicate/blank headers unique without deleting or rearranging data.
+
+    For repeated headers, earlier occurrences receive a suffix and the final
+    occurrence keeps the original header. This preserves the existing
+    last-match behavior of normalized column lookups while retaining every
+    source column and all of its transaction values.
+    """
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty and len(df.columns) == 0:
+        return df
+
+    original_names = []
+    for position, column in enumerate(df.columns, start=1):
+        name = str(column).strip()
+        if not name or name.lower() == "nan":
+            name = f"Unnamed_Column_{position}"
+        original_names.append(name)
+
+    total_counts = {}
+    for name in original_names:
+        total_counts[name] = total_counts.get(name, 0) + 1
+
+    seen_counts = {}
+    reserved_names = set(original_names)
+    used_names = set()
+    unique_names = []
+
+    for name in original_names:
+        seen_counts[name] = seen_counts.get(name, 0) + 1
+        is_last_occurrence = seen_counts[name] == total_counts[name]
+
+        if is_last_occurrence:
+            candidate = name
+        else:
+            suffix = seen_counts[name]
+            candidate = f"{name}__duplicate_{suffix}"
+            while candidate in used_names or candidate in reserved_names:
+                suffix += 1
+                candidate = f"{name}__duplicate_{suffix}"
+
+        # Defensive collision handling for unusual source headers.
+        if candidate in used_names:
+            suffix = 1
+            base_candidate = candidate
+            while candidate in used_names or candidate in reserved_names:
+                candidate = f"{base_candidate}__{suffix}"
+                suffix += 1
+
+        used_names.add(candidate)
+        unique_names.append(candidate)
+
+    if list(df.columns) == unique_names:
+        return df
+
+    result = df.copy()
+    result.columns = unique_names
+    return result
+
+
 def discover_mpr_date_folders(zip_names):
     """Return {date: [ZIP members]} for files stored inside date-named folders.
 
@@ -979,6 +1038,14 @@ def find_vendor_files(zip_names, vendor_name, vendor_key):
         vendor_name.replace(" ", ""),
         vendor_key.replace("_", ""),
     ]
+
+    # The ZIP's numbered vendor folder is named "15 KotakJusPay",
+    # while the configured vendor/output name is "KotakJusPay_UPI".
+    # Add the folder's actual name as an alias without changing its parsing logic.
+    extra_folder_aliases = {
+        "kotakjuspay_upi": ["KotakJusPay"],
+    }
+    aliases.extend(extra_folder_aliases.get(str(vendor_key).lower(), []))
     aliases = [normalize_path_name(t) for t in aliases if t]
 
     for name in zip_names:
@@ -1003,7 +1070,10 @@ def find_vendor_files(zip_names, vendor_name, vendor_key):
         
 
         normalized_full = normalize_path_name(name)
-        path_parts = [normalize_path_name(part) for part in name.split("/")]
+        path_parts = [
+            re.sub(r"^\d+", "", normalize_path_name(part))
+            for part in str(name).replace("\\", "/").split("/")
+        ]
 
         if any(
             tok and (
@@ -1064,9 +1134,19 @@ def process_vendor_files(zip_ref, zip_names, vendor):
              else:
               calc_df = df.copy()
 
-             calc_frames.append(calc_df)
-             # 🔥 FIX: ALWAYS use ORIGINAL df for output
-             processed_frames.append(df.copy(deep=True))
+             # Keep all transaction columns, but disambiguate repeated source
+             # headers before concatenating files/dates. No columns or rows are dropped.
+             duplicate_headers = df.columns[df.columns.duplicated(keep=False)].tolist()
+             if duplicate_headers:
+              st.warning(
+                  f"{name}: duplicate source headers in {os.path.basename(fpath)}; "
+                  f"preserved with unique names: {duplicate_headers}"
+              )
+
+             calc_frames.append(make_unique_column_names(calc_df))
+             # ALWAYS use the original processed data for output; only header
+             # labels are made unique so every source field remains available.
+             processed_frames.append(make_unique_column_names(df.copy(deep=True)))
                
             # if df is None or df.empty:
             #     processed_frames.append(df)
@@ -1334,7 +1414,7 @@ def reindex_to_schema(df, columns):
     """Keep only the requested columns, in order; add blanks for missing columns."""
     if df is None or not isinstance(df, pd.DataFrame):
         return pd.DataFrame(columns=columns)
-    out = df.copy()
+    out = make_unique_column_names(df.copy())
     for col in columns:
         if col not in out.columns:
             out[col] = pd.NA
@@ -1355,12 +1435,26 @@ def build_workbook_bytes(excel_data, summary_results, mpr_date):
             if exact_cols is not None:
                 df_to_write = enforce_exact_output_schema(df_to_write, exact_cols)
 
+            # Final safety net for output sheets without a fixed schema (notably
+            # KotakJusPay): keep every column but ensure Excel headers are unique.
+            duplicate_headers = (
+                df_to_write.columns[df_to_write.columns.duplicated(keep=False)].tolist()
+                if isinstance(df_to_write, pd.DataFrame) else []
+            )
+            df_to_write = make_unique_column_names(df_to_write)
+
             try:
                 df_to_write.to_excel(writer, sheet_name=sheet_name[:31], index=False)
-            except Exception:
-                pd.DataFrame(df_to_write.astype(str)).to_excel(
-                    writer, sheet_name=sheet_name[:31], index=False
-                )
+            except Exception as e:
+                raise RuntimeError(
+                    f"Excel export failed for sheet '{sheet_name}' "
+                    f"(source vendor: {source_vendor_name or 'template'}). "
+                    f"Original error: {type(e).__name__}: {e}. "
+                    f"Duplicate headers before final cleanup: {duplicate_headers}. "
+                    f"DataFrame shape: {getattr(df_to_write, 'shape', None)}; "
+                    f"columns unique after cleanup: "
+                    f"{getattr(df_to_write.columns, 'is_unique', 'unknown')}"
+                ) from e
     output.seek(0)
     return output.getvalue()
 
