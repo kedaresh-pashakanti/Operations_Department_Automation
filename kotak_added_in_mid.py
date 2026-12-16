@@ -14,10 +14,10 @@ from datetime import date
 # =========================================================
 st.set_page_config(page_title="SP Cross Check", layout="wide")
 st.title("SP Cross Check")
-st.markdown("Upload ZIP → Select MPR Date → Process → Summary → Download")
+st.markdown("Upload ZIP containing date-wise folders → Process → Summary → Download")
 
-mpr_date = st.date_input("Select MPR Date", value=date.today())
-MPR_DATE = mpr_date.strftime("%Y-%m-%d")
+# MPR_DATE is set separately for each date folder during ZIP processing.
+MPR_DATE = None
 
 # "%Y-%m-%d"      # 2026-03-23
 # "%d-%m-%Y"      # 23-03-2026
@@ -3129,30 +3129,150 @@ def build_sql_style_report_workbook_bytes(report_df):
 # =========================================================
 # MAIN UI
 # =========================================================
+def parse_mpr_folder_date(folder_name):
+    """Read DD-MM-YYYY or DDMMYYYY folder names."""
+    folder_name = str(folder_name).strip()
+    for fmt in ("%d-%m-%Y", "%d%m%Y"):
+        try:
+            return pd.to_datetime(folder_name, format=fmt).date()
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def get_date_folder_members(zip_names):
+    """
+    Detect date folders anywhere in the ZIP path and group their files
+    by MPR date. Supports an optional parent folder above the date folders.
+    """
+    date_folder_prefixes = {}
+
+    for member_name in zip_names:
+        if member_name.endswith("/"):
+            continue
+
+        parts = member_name.strip("/").split("/")
+        for idx, part in enumerate(parts[:-1]):
+            folder_date = parse_mpr_folder_date(part)
+            if folder_date is not None:
+                folder_prefix = "/".join(parts[:idx + 1])
+                date_folder_prefixes.setdefault(folder_date, set()).add(folder_prefix)
+                break
+
+    date_folder_members = {}
+    for folder_date, prefixes in date_folder_prefixes.items():
+        date_folder_members[folder_date] = [
+            name for name in zip_names
+            if not name.endswith("/")
+            and any(name.startswith(prefix + "/") for prefix in prefixes)
+        ]
+
+    return dict(sorted(date_folder_members.items(), key=lambda item: item[0]))
+
+
 zip_file = st.file_uploader("Upload ZIP file", type=["zip"])
 
 summary_results = {}
 excel_data = {}
+mid_comparisons_by_date = []
+sql_reports_by_date = []
+processed_date_list = []
 
 if zip_file:
     try:
         zip_ref = zipfile.ZipFile(zip_file)
         zip_names = zip_ref.namelist()
+        date_folder_members = get_date_folder_members(zip_names)
 
-        st.subheader("Vendor status")
+        if not date_folder_members:
+            st.error(
+                "No MPR date folders found in the ZIP. "
+                "Folder names must be DD-MM-YYYY or DDMMYYYY."
+            )
+        else:
+            st.subheader("Detected MPR Dates")
+            processed_date_list = list(date_folder_members.keys())
+            st.write(", ".join(d.strftime("%d-%m-%Y") for d in processed_date_list))
+            st.subheader("Vendor status")
 
-        for vendor in vendors:
-            status_text, total, df_out, error_text = process_vendor_files(zip_ref, zip_names, vendor)
+            # Process each MPR date folder independently.
+            for current_mpr_date, current_zip_names in date_folder_members.items():
+                MPR_DATE = current_mpr_date.strftime("%Y-%m-%d")
+                st.markdown(f"### MPR Date: {current_mpr_date.strftime('%d-%m-%Y')}")
 
-            if total is not None and df_out is not None:
-                st.success(status_text)
-                summary_results[vendor["name"]] = total
-                excel_data[vendor["name"]] = df_out
-                st.caption(", ".join([str(c) for c in df_out.columns[:20]]))
-            else:
-                st.error(status_text)
+                date_summary_results = {}
 
-            st.markdown("---")
+                for vendor in vendors:
+                    status_text, total, df_out, error_text = process_vendor_files(
+                        zip_ref, current_zip_names, vendor
+                    )
+
+                    if total is not None and df_out is not None:
+                        st.success(status_text)
+                        date_summary_results[vendor["name"]] = total
+                        summary_results[vendor["name"]] = (
+                            summary_results.get(vendor["name"], 0.0) + total
+                        )
+
+                        if vendor["name"] not in excel_data:
+                            excel_data[vendor["name"]] = df_out.copy()
+                        else:
+                            excel_data[vendor["name"]] = pd.concat(
+                                [excel_data[vendor["name"]], df_out],
+                                ignore_index=True,
+                                sort=False
+                            )
+
+                        st.caption(", ".join([str(c) for c in df_out.columns[:20]]))
+                    else:
+                        st.error(status_text)
+
+                    st.markdown("---")
+
+                # Generate date-dependent reports using this folder's date.
+                if date_summary_results:
+                    date_summary_df = pd.DataFrame(
+                        list(date_summary_results.items()),
+                        columns=["Vendor", "Total"]
+                    )
+
+                    comparison_df, filtered_mid_df, mid_error = build_mid_mapping_comparison(
+                        date_summary_df, current_mpr_date
+                    )
+
+                    if not mid_error and comparison_df is not None:
+                        comparison_df.insert(
+                            0, "MPR_Date", current_mpr_date.strftime("%d-%m-%Y")
+                        )
+                        mid_comparisons_by_date.append(comparison_df)
+                    elif mid_error:
+                        st.warning(
+                            f"MID Mapping comparison for "
+                            f"{current_mpr_date.strftime('%d-%m-%Y')}: {mid_error}"
+                        )
+
+                    date_excel_data = {}
+                    for vendor_name, vendor_df in excel_data.items():
+                        if "MPR_Date" in vendor_df.columns:
+                            date_values = pd.to_datetime(
+                                vendor_df["MPR_Date"], errors="coerce"
+                            ).dt.date
+                            date_df = vendor_df[date_values == current_mpr_date].copy()
+                            if not date_df.empty:
+                                date_excel_data[vendor_name] = date_df
+
+                    sql_report_df, sql_report_error = build_sql_style_report(
+                        date_excel_data, current_mpr_date
+                    )
+
+                    if not sql_report_error and sql_report_df is not None:
+                        sql_reports_by_date.append(sql_report_df)
+                    elif sql_report_error:
+                        st.warning(
+                            f"SQL Style Report for "
+                            f"{current_mpr_date.strftime('%d-%m-%Y')}: "
+                            f"{sql_report_error}"
+                        )
 
     except Exception as e:
         st.error(f"ZIP processing failed: {e}")
@@ -3160,75 +3280,79 @@ if zip_file:
 # =========================================================
 # SUMMARY + DOWNLOAD
 # =========================================================
-# =========================================================
-# SUMMARY + DOWNLOAD
-# =========================================================
 if summary_results:
-    st.header("📊 Summary Table")
+    st.header("📊 Consolidated Summary Table")
     summary_df = pd.DataFrame(
         list(summary_results.items()),
         columns=["Vendor", "Total"]
     )
-
     st.dataframe(summary_df)
 
-    main_xlsx = build_workbook_bytes(excel_data, summary_results, mpr_date)
+    output_date_label = (
+        f"{processed_date_list[0].strftime('%d-%m-%Y')}_to_"
+        f"{processed_date_list[-1].strftime('%d-%m-%Y')}"
+        if len(processed_date_list) > 1
+        else processed_date_list[0].strftime("%d-%m-%Y")
+    )
+
+    # Combined workbook contains all processed MPR dates.
+    main_xlsx = build_workbook_bytes(
+        excel_data, summary_results, processed_date_list[-1]
+    )
     summary_xlsx = build_summary_workbook_bytes(summary_df)
 
-    # =========================================================
-    # MID MAPPING COMPARISON
-    # =========================================================
+    # MID Mapping comparison, calculated separately for each MPR date.
     st.header("🔍 MID Mapping Compare")
-    comparison_df, filtered_mid_df, mid_error = build_mid_mapping_comparison(summary_df, mpr_date)
-
-    if mid_error:
-        st.warning(mid_error)
-    else:
-        st.caption(f"MID Mapping file: {MID_MAPPING_FILE_PATH}")
-        st.dataframe(style_mid_mapping_df(comparison_df))
-
-        mid_xlsx = build_mid_mapping_workbook_bytes(comparison_df, filtered_mid_df)
-
+    if mid_comparisons_by_date:
+        combined_mid_comparison_df = pd.concat(
+            mid_comparisons_by_date, ignore_index=True, sort=False
+        )
+        st.dataframe(style_mid_mapping_df(combined_mid_comparison_df))
+        mid_xlsx = build_mid_mapping_workbook_bytes(
+            combined_mid_comparison_df, None
+        )
         st.download_button(
             label="Download MID Mapping Compare Excel",
             data=mid_xlsx,
-            file_name=f"MID_Mapping_Compare_{mpr_date.strftime('%d %b %Y')}.xlsx",
+            file_name=f"MID_Mapping_Compare_{output_date_label}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-
-    # =========================================================
-    # SQL STYLE REPORT
-    # =========================================================
-    st.header("📄 SQL Style Report")
-    sql_report_df, sql_report_error = build_sql_style_report(excel_data, mpr_date)
-
-    if sql_report_error:
-        st.warning(sql_report_error)
     else:
-        st.dataframe(sql_report_df)
-        sql_report_xlsx = build_sql_style_report_workbook_bytes(sql_report_df)
+        st.warning("MID Mapping comparison could not be generated for the detected dates.")
 
+    # SQL Style Report, calculated separately for each MPR date.
+    st.header("📄 SQL Style Report")
+    if sql_reports_by_date:
+        combined_sql_report_df = pd.concat(
+            sql_reports_by_date, ignore_index=True, sort=False
+        )
+        st.dataframe(combined_sql_report_df)
+        sql_report_xlsx = build_sql_style_report_workbook_bytes(
+            combined_sql_report_df
+        )
         st.download_button(
             label="Download SQL Style Report",
             data=sql_report_xlsx,
-            file_name=f"SQL_Style_Report_{mpr_date.strftime('%d %b %Y')}.xlsx",
+            file_name=f"SQL_Style_Report_{output_date_label}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+    else:
+        st.warning("SQL Style Report could not be generated for the detected dates.")
 
-    # 🔥 Button 1: Main Excel
     st.download_button(
         label="Download Main Excel",
         data=main_xlsx,
-        file_name=f"Upload_Format- {mpr_date.strftime('%d %b %Y')}.xlsx",
+        file_name=f"Upload_Format_{output_date_label}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
-    # 🔥 Button 2: Summary Excel
     st.download_button(
         label="Download Summary Excel",
         data=summary_xlsx,
-        file_name=f"Summary- {mpr_date.strftime('%d %b %Y')}.xlsx",
+        file_name=f"Summary_{output_date_label}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
 elif zip_file:
     st.info("No vendor data was processed from the ZIP.")
+
